@@ -7,8 +7,8 @@
  * and servo (destination) IDs; setting the reply-required bit makes the servo answer with the registers that were read.
  *
  * moteus normally runs at 1Mbit/s with a 5Mbit/s data phase, which the 48MHz CAN clock cannot generate. We therefore send
- * CAN-FD frames without bit rate switching, so the whole frame runs at 1Mbit/s. moteus copies the BRS and FD flags of a
- * request into its reply, so replies also arrive without BRS.
+ * CAN-FD frames without bit rate switching, so the whole frame runs at 1Mbit/s. On hardware, moteus replies also arrived
+ * without BRS (observed, not stated in the moteus docs).
  */
 
 #ifndef SRC_CAN_BUS_PROTOCOLS_MOTEUSPROTOCOL_H_
@@ -24,7 +24,7 @@ class MoteusProtocol final : public CanBusProtocol
 {
 public:
 	static constexpr uint32_t BitRate = 1'000'000;
-	static constexpr float SamplePoint = 0.667;											// moteus recommends about 66.6%; at 48 quanta per bit 0.666 would truncate to 31/48 = 64.6%, this gives 32/48 = 66.7%
+	static constexpr float SamplePoint = 0.667;											// matches mjbots' socketcan example (0.666); at 48 quanta per bit 0.666 would truncate to 31/48 = 64.6%, this gives 32/48 = 66.7%
 	static constexpr size_t MaxDataLength = 64;											// CAN-FD
 
 	const char *_ecv_array GetName() const noexcept override { return "moteus"; }
@@ -72,32 +72,11 @@ namespace Moteus
 		timeout = 11,
 	};
 
-	// Builds one moteus frame in a CanMessageBuffer. Call the Write/Read functions, then Finish before sending.
-	// Each function returns false if the frame is full, in which case the frame must not be sent.
-	class FrameBuilder
-	{
-	public:
-		FrameBuilder(CanMessageBuffer& p_buf, uint8_t servoId, uint8_t hostId = DefaultHostId) noexcept;
-
-		bool WriteInt8(uint16_t startRegister, const int8_t *_ecv_array values, size_t count) noexcept;
-		bool WriteFloat(uint16_t startRegister, const float *_ecv_array values, size_t count) noexcept;
-		bool ReadInt8(uint16_t startRegister, size_t count) noexcept;							// also sets the reply-required bit
-		bool ReadFloat(uint16_t startRegister, size_t count) noexcept;							// also sets the reply-required bit
-
-		void Finish() noexcept;																	// pad to a valid CAN-FD length and set the ID and flags
-
-	private:
-		bool AddHeader(uint8_t baseType, uint16_t startRegister, size_t count) noexcept;
-		bool AddVaruint(uint32_t value) noexcept;
-		bool HaveSpace(size_t bytes) const noexcept { return length + bytes <= MoteusProtocol::MaxDataLength; }
-
-		CanMessageBuffer& buf;
-		size_t length;
-		uint8_t servoId;
-		uint8_t hostId;
-		bool replyRequired;
-		bool overflowed;
-	};
+	// Frames for the three things we ask a servo to do. Each one fills in buf and returns true, or returns false if the frame
+	// could not be built, in which case buf must not be sent. If query is true the frame also asks the servo to reply with its state.
+	bool MakeStop(CanMessageBuffer& buf, uint8_t servoId, bool query) noexcept;
+	bool MakePosition(CanMessageBuffer& buf, uint8_t servoId, float position, float velocity, float maxTorque, bool query) noexcept;
+	bool MakeQuery(CanMessageBuffer& buf, uint8_t servoId) noexcept;
 
 	// The servo state decoded from a reply. Fields that were not in the reply are left unchanged.
 	struct ServoState
@@ -111,17 +90,8 @@ namespace Moteus
 		float temperature = 0.0;						// degrees C
 	};
 
-	// Frames for common operations. Each returns false if the frame could not be built.
-	bool MakeStop(CanMessageBuffer& buf, uint8_t servoId, bool query) noexcept;
-	bool MakePosition(CanMessageBuffer& buf, uint8_t servoId, float position, float velocity, float maxTorque, bool query) noexcept;
-	bool MakeQuery(CanMessageBuffer& buf, uint8_t servoId) noexcept;
-
-	// Decode a received frame. Returns false if it is not a reply from servoId to hostId, or if it contains an error subframe.
+	// Decode a received frame. Returns false if it is not a reply from servoId to hostId, or if it can't be decoded.
 	bool ParseReply(const CanMessageBuffer& buf, uint8_t servoId, ServoState& state, uint8_t hostId = DefaultHostId) noexcept;
-
-	// Send a frame built with the reply-required bit set and wait for the matching reply, decoding it into state.
-	// On return buf holds the last frame received. Returns false if no valid reply arrived within the timeout.
-	bool Transact(CanTransport& bus, CanMessageBuffer& buf, uint8_t servoId, ServoState& state, uint32_t timeoutMillis) noexcept;
 }
 
 #endif	// SUPPORT_CAN_EXPANSION && DUAL_CAN

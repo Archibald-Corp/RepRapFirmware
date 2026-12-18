@@ -10,27 +10,6 @@
 
 #include <CanMessageBuffer.h>
 #include <General/Portability.h>
-#include <limits>
-
-// Subframe types. Read, write and reply types have the register count in their 2 LSBs, or 0 there if the count follows as a varuint.
-namespace SubframeType
-{
-	constexpr uint8_t WriteInt8 = 0x00;
-	constexpr uint8_t WriteFloat = 0x0c;
-	constexpr uint8_t ReadInt8 = 0x10;
-	constexpr uint8_t ReadFloat = 0x1c;
-	constexpr uint8_t ReplyBase = 0x20;				// 0x20 int8, 0x24 int16, 0x28 int32, 0x2c float
-	constexpr uint8_t ReplyInt8 = 0x20;
-	constexpr uint8_t ReplyInt16 = 0x24;
-	constexpr uint8_t ReplyInt32 = 0x28;
-	constexpr uint8_t ReplyFloat = 0x2c;
-	constexpr uint8_t WriteError = 0x30;
-	constexpr uint8_t ReadError = 0x31;
-	constexpr uint8_t Nop = 0x50;					// also used to pad frames to a valid CAN-FD length
-}
-
-constexpr uint32_t ReplyRequiredBit = 0x8000;
-constexpr uint32_t MaxStandardId = 0x7FF;
 
 void MoteusProtocol::GetTiming(CanTiming& timing) const noexcept
 {
@@ -45,324 +24,340 @@ void MoteusProtocol::SetupFilters(CanTransport& bus) const noexcept
 	bus.SetExtendedFilter(0, CanRxQueue::fifo0, 0, 0);
 }
 
-// Frame building
-
-Moteus::FrameBuilder::FrameBuilder(CanMessageBuffer& p_buf, uint8_t p_servoId, uint8_t p_hostId) noexcept
-	: buf(p_buf), length(0), servoId(p_servoId), hostId(p_hostId), replyRequired(false), overflowed(false)
+// A frame's data is a list of subframes. A write is a type byte, a start register and the values; a read is a type byte and a
+// start register. The type byte holds what to do in bits 4-7, the value type in bits 2-3 and the register count in bits 0-1.
+namespace Subframe
 {
+	constexpr uint8_t Write = 0x00;
+	constexpr uint8_t Read = 0x10;
+	constexpr uint8_t Reply = 0x20;
+	constexpr uint8_t Nop = 0x50;					// also pads a frame to a legal CAN-FD length
+
+	constexpr uint8_t Int8 = 0x00;
+	constexpr uint8_t Float = 0x0c;
+
+	constexpr uint8_t WhatMask = 0xf0;
+	constexpr uint8_t ValueTypeMask = 0x0c;
+	constexpr uint8_t CountMask = 0x03;
+
+	constexpr size_t MaxRegisters = 3;				// so the count fits in bits 0-1
+	constexpr uint16_t MaxRegister = 0x7F;			// so the register number fits in one byte
 }
 
-bool Moteus::FrameBuilder::AddVaruint(uint32_t value) noexcept
+// CAN ID: bit 15 asks for a reply, bits 8-14 are the source (us), bits 0-6 the destination (the servo)
+namespace FrameId
 {
-	do
-	{
-		if (!HaveSpace(1))
-		{
-			overflowed = true;
-			return false;
-		}
-		uint8_t b = value & 0x7F;
-		value >>= 7;
-		if (value != 0)
-		{
-			b |= 0x80;
-		}
-		buf.msg.raw[length++] = b;
-	} while (value != 0);
-	return true;
+	constexpr uint32_t ReplyWanted = 0x8000;
+	constexpr unsigned int SourceShift = 8;
+	constexpr uint32_t MaxStandardId = 0x7FF;		// larger IDs need a 29-bit extended ID
 }
 
-bool Moteus::FrameBuilder::AddHeader(uint8_t baseType, uint16_t startRegister, size_t count) noexcept
-{
-	if (count == 0 || !HaveSpace(1))
-	{
-		overflowed = true;
-		return false;
-	}
-	if (count <= 3)
-	{
-		buf.msg.raw[length++] = baseType | (uint8_t)count;
-	}
-	else
-	{
-		buf.msg.raw[length++] = baseType;
-		if (!AddVaruint(count))
-		{
-			return false;
-		}
-	}
-	return AddVaruint(startRegister);
-}
-
-bool Moteus::FrameBuilder::WriteInt8(uint16_t startRegister, const int8_t *_ecv_array values, size_t count) noexcept
-{
-	if (!AddHeader(SubframeType::WriteInt8, startRegister, count) || !HaveSpace(count))
-	{
-		overflowed = true;
-		return false;
-	}
-	for (size_t i = 0; i < count; ++i)
-	{
-		buf.msg.raw[length++] = (uint8_t)values[i];
-	}
-	return true;
-}
-
-bool Moteus::FrameBuilder::WriteFloat(uint16_t startRegister, const float *_ecv_array values, size_t count) noexcept
-{
-	if (!AddHeader(SubframeType::WriteFloat, startRegister, count) || !HaveSpace(count * sizeof(float)))
-	{
-		overflowed = true;
-		return false;
-	}
-	for (size_t i = 0; i < count; ++i)
-	{
-		StoreLEF32(&buf.msg.raw[length], values[i]);
-		length += sizeof(float);
-	}
-	return true;
-}
-
-bool Moteus::FrameBuilder::ReadInt8(uint16_t startRegister, size_t count) noexcept
-{
-	replyRequired = true;
-	return AddHeader(SubframeType::ReadInt8, startRegister, count);
-}
-
-bool Moteus::FrameBuilder::ReadFloat(uint16_t startRegister, size_t count) noexcept
-{
-	replyRequired = true;
-	return AddHeader(SubframeType::ReadFloat, startRegister, count);
-}
-
-// Return the smallest valid CAN-FD data length that holds 'length' bytes
+// Return the shortest legal CAN-FD data length that holds 'length' bytes
 static size_t PaddedLength(size_t length) noexcept
 {
-	if (length <= 8) { return length; }
-	if (length <= 24) { return (length + 3) & ~(size_t)3; }			// 12, 16, 20, 24
-	if (length <= 32) { return 32; }
-	if (length <= 48) { return 48; }
-	return 64;
-}
-
-void Moteus::FrameBuilder::Finish() noexcept
-{
-	const size_t paddedLength = PaddedLength(length);
-	while (length < paddedLength)
+	if (length <= 8)
 	{
-		buf.msg.raw[length++] = SubframeType::Nop;
+		return length;								// 0 to 8 are all legal
 	}
-
-	const uint32_t id = (replyRequired ? ReplyRequiredBit : 0) | ((uint32_t)hostId << 8) | servoId;
-	buf.id.SetReceivedId(id);
-	buf.extId = (id > MaxStandardId);
-	buf.dataLength = length;
-	buf.fdMode = 1;
-	buf.useBrs = 0;
-	buf.remote = 0;
-	buf.marker = 0;
-	buf.reportInFifo = 0;
+	constexpr size_t LongerLengths[] = { 12, 16, 20, 24, 32, 48, 64 };
+	for (size_t legal : LongerLengths)
+	{
+		if (length <= legal)
+		{
+			return legal;
+		}
+	}
+	return 64;										// not reached: FrameWriter never writes more than 64 bytes
 }
 
-// Common frames
-
-// Add reads of the registers that ServoState holds
-static bool AddStateQuery(Moteus::FrameBuilder& frame) noexcept
+namespace
 {
-	return frame.ReadInt8(Moteus::Register::Mode, 1)
-		&& frame.ReadFloat(Moteus::Register::Position, 3)				// position, velocity, torque
-		&& frame.ReadFloat(Moteus::Register::Voltage, 2)				// voltage, temperature
-		&& frame.ReadInt8(Moteus::Register::Fault, 1);
+	// Writes a moteus frame from left to right. Errors are remembered, and Finish refuses the frame if there were any.
+	class FrameWriter
+	{
+	public:
+		FrameWriter(CanMessageBuffer& p_buf, uint8_t p_servoId) noexcept : buf(p_buf), servoId(p_servoId) { }
+
+		// Must be followed by exactly 'count' values
+		void WriteHeader(uint8_t valueType, size_t count, uint16_t startRegister) noexcept
+		{
+			Header(Subframe::Write, valueType, count, startRegister);
+			valuesOwed = count;
+			typeOwed = valueType;
+		}
+
+		// The servo sends the values back in its reply
+		void ReadHeader(uint8_t valueType, size_t count, uint16_t startRegister) noexcept
+		{
+			Header(Subframe::Read, valueType, count, startRegister);
+			replyWanted = true;
+		}
+
+		void Int8(int8_t value) noexcept
+		{
+			TakeValue(Subframe::Int8);
+			Byte((uint8_t)value);
+		}
+
+		void Float(float value) noexcept
+		{
+			TakeValue(Subframe::Float);
+			if (length + sizeof(float) > MoteusProtocol::MaxDataLength)
+			{
+				ok = false;
+				return;
+			}
+			StoreLEF32(&buf.msg.raw[length], value);	// little-endian, and safe at any alignment
+			length += sizeof(float);
+		}
+
+		bool Finish() noexcept;
+
+	private:
+		void Header(uint8_t what, uint8_t valueType, size_t count, uint16_t startRegister) noexcept
+		{
+			if (valuesOwed != 0 || count == 0 || count > Subframe::MaxRegisters || startRegister > Subframe::MaxRegister)
+			{
+				ok = false;							// the last write is short of values, or this header needs more than two bytes
+			}
+			Byte(what | valueType | (uint8_t)count);
+			Byte((uint8_t)startRegister);
+		}
+
+		void TakeValue(uint8_t valueType) noexcept
+		{
+			if (valuesOwed == 0 || valueType != typeOwed)
+			{
+				ok = false;
+			}
+			else
+			{
+				--valuesOwed;
+			}
+		}
+
+		void Byte(uint8_t b) noexcept
+		{
+			if (length >= MoteusProtocol::MaxDataLength)
+			{
+				ok = false;
+				return;
+			}
+			buf.msg.raw[length++] = b;
+		}
+
+		CanMessageBuffer& buf;
+		const uint8_t servoId;
+		size_t length = 0;							// also where the next byte goes
+		size_t valuesOwed = 0;						// values the last write header still expects
+		uint8_t typeOwed = 0;
+		bool replyWanted = false;
+		bool ok = true;
+	};
+
+	// Pad the frame, then set its ID and flags. Returns false if the frame must not be sent.
+	bool FrameWriter::Finish() noexcept
+	{
+		if (!ok || valuesOwed != 0)
+		{
+			return false;
+		}
+
+		const size_t paddedLength = PaddedLength(length);
+		while (length < paddedLength)
+		{
+			buf.msg.raw[length++] = Subframe::Nop;	// moteus would read zeros as a write subframe
+		}
+
+		const uint32_t id = (replyWanted ? FrameId::ReplyWanted : 0) | ((uint32_t)Moteus::DefaultHostId << FrameId::SourceShift) | servoId;
+		buf.id.SetReceivedId(id);					// CanId's other setters build Duet-format IDs
+		buf.extId = (id > FrameId::MaxStandardId);
+
+		// Set every flag, because a buffer last used for a Duet message would have useBrs = 1
+		buf.dataLength = length;
+		buf.fdMode = 1;
+		buf.useBrs = 0;
+		buf.remote = 0;
+		buf.marker = 0;
+		buf.reportInFifo = 0;
+		return true;
+	}
 }
 
+// Ask for every register that ServoState holds
+static void AddStateQuery(FrameWriter& frame) noexcept
+{
+	frame.ReadHeader(Subframe::Int8, 1, Moteus::Register::Mode);
+	frame.ReadHeader(Subframe::Float, 3, Moteus::Register::Position);			// position, velocity, torque
+	frame.ReadHeader(Subframe::Float, 2, Moteus::Register::Voltage);			// voltage, temperature
+	frame.ReadHeader(Subframe::Int8, 1, Moteus::Register::Fault);
+}
+
+// Also the only way to take a servo out of fault or timeout mode
 bool Moteus::MakeStop(CanMessageBuffer& buf, uint8_t servoId, bool query) noexcept
 {
-	FrameBuilder frame(buf, servoId);
-	const int8_t mode = (int8_t)Mode::stopped;
-	if (!frame.WriteInt8(Register::Mode, &mode, 1) || (query && !AddStateQuery(frame)))
+	FrameWriter frame(buf, servoId);
+
+	frame.WriteHeader(Subframe::Int8, 1, Register::Mode);
+	frame.Int8((int8_t)Mode::stopped);
+
+	if (query)
 	{
-		return false;
+		AddStateQuery(frame);
 	}
-	frame.Finish();
-	return true;
+	return frame.Finish();
 }
 
+// moteus requires the mode to be the first register written in a command
 bool Moteus::MakePosition(CanMessageBuffer& buf, uint8_t servoId, float position, float velocity, float maxTorque, bool query) noexcept
 {
-	FrameBuilder frame(buf, servoId);
-	const int8_t mode = (int8_t)Mode::position;
-	const float positionAndVelocity[2] = { position, velocity };
-	if (   !frame.WriteInt8(Register::Mode, &mode, 1)
-		|| !frame.WriteFloat(Register::CommandPosition, positionAndVelocity, 2)
-		|| !frame.WriteFloat(Register::CommandMaxTorque, &maxTorque, 1)
-		|| (query && !AddStateQuery(frame))
-	   )
+	FrameWriter frame(buf, servoId);
+
+	frame.WriteHeader(Subframe::Int8, 1, Register::Mode);
+	frame.Int8((int8_t)Mode::position);
+
+	frame.WriteHeader(Subframe::Float, 2, Register::CommandPosition);			// command position then command velocity
+	frame.Float(position);
+	frame.Float(velocity);
+
+	frame.WriteHeader(Subframe::Float, 1, Register::CommandMaxTorque);
+	frame.Float(maxTorque);
+
+	if (query)
 	{
-		return false;
+		AddStateQuery(frame);
 	}
-	frame.Finish();
-	return true;
+	return frame.Finish();
 }
 
 bool Moteus::MakeQuery(CanMessageBuffer& buf, uint8_t servoId) noexcept
 {
-	FrameBuilder frame(buf, servoId);
-	if (!AddStateQuery(frame))
-	{
-		return false;
-	}
-	frame.Finish();
-	return true;
+	FrameWriter frame(buf, servoId);
+	AddStateQuery(frame);
+	return frame.Finish();
 }
 
-// Reply parsing
-
-enum class ParseResult : uint8_t { notForUs, ok, error };
-
-static bool FetchVaruint(const uint8_t *_ecv_array data, size_t length, size_t& pos, uint32_t& value) noexcept
+namespace
 {
-	value = 0;
-	for (unsigned int shift = 0; shift < 35; shift += 7)
+	// Reads a moteus reply from left to right. Reading past the end gives zeros and clears ok.
+	class FrameReader
 	{
-		if (pos >= length)
+	public:
+		explicit FrameReader(const CanMessageBuffer& buf) noexcept
+			: data(buf.msg.raw), length((buf.dataLength < sizeof(buf.msg.raw)) ? buf.dataLength : sizeof(buf.msg.raw)) { }
+
+		bool AtEnd() const noexcept { return pos >= length; }
+		bool Ok() const noexcept { return ok; }
+		size_t Remaining() const noexcept { return length - pos; }
+
+		uint8_t Byte() noexcept
 		{
-			return false;
+			if (pos >= length)
+			{
+				ok = false;
+				return 0;
+			}
+			return data[pos++];
 		}
-		const uint8_t b = data[pos++];
-		value |= (uint32_t)(b & 0x7F) << shift;
-		if ((b & 0x80) == 0)
+
+		float Float() noexcept
 		{
-			return true;
+			if (pos + sizeof(float) > length)
+			{
+				ok = false;
+				pos = length;
+				return 0.0;
+			}
+			const float value = LoadLEF32(&data[pos]);
+			pos += sizeof(float);
+			return value;
 		}
-	}
-	return false;
+
+		// 7 bits per byte, low bits first; bit 7 set means another byte follows. A 32-bit value takes at most 5 bytes.
+		uint32_t Varuint() noexcept
+		{
+			uint32_t value = 0;
+			for (unsigned int shift = 0; shift < 35; shift += 7)
+			{
+				const uint8_t b = Byte();
+				value |= (uint32_t)(b & 0x7F) << shift;
+				if ((b & 0x80) == 0)
+				{
+					return value;
+				}
+			}
+			ok = false;
+			return 0;
+		}
+
+	private:
+		const uint8_t *_ecv_array data;
+		size_t length;
+		size_t pos = 0;
+		bool ok = true;
+	};
 }
 
-// Return the value of one LSB of an integer reply for this register, or 0 if the register has no scaling (e.g. mode, fault)
-static float ScaleFor(uint16_t reg, uint8_t replyType) noexcept
+// Put one value into the matching ServoState field. Registers we don't track are ignored.
+static void Store(Moteus::ServoState& state, uint16_t reg, float value) noexcept
 {
-	const unsigned int sizeIndex = (replyType == SubframeType::ReplyInt8) ? 0 : (replyType == SubframeType::ReplyInt16) ? 1 : 2;
 	switch (reg)
 	{
-	case Moteus::Register::Position:		{ constexpr float s[] = { 0.01, 0.0001, 0.00001 };	return s[sizeIndex]; }
-	case Moteus::Register::Velocity:		{ constexpr float s[] = { 0.1, 0.00025, 0.00001 };	return s[sizeIndex]; }
-	case Moteus::Register::Torque:			{ constexpr float s[] = { 0.5, 0.01, 0.001 };		return s[sizeIndex]; }
-	case Moteus::Register::Voltage:			{ constexpr float s[] = { 0.5, 0.1, 0.001 };		return s[sizeIndex]; }
-	case Moteus::Register::Temperature:		{ constexpr float s[] = { 1.0, 0.1, 0.001 };		return s[sizeIndex]; }
-	default:								return 0.0;
-	}
-}
-
-static void StoreValue(Moteus::ServoState& state, uint16_t reg, float value) noexcept
-{
-	switch (reg)
-	{
-	case Moteus::Register::Mode:			state.mode = (uint8_t)value; break;
-	case Moteus::Register::Fault:			state.fault = (uint8_t)value; break;
+	case Moteus::Register::Mode:			state.mode = (uint8_t)(int)value; break;		// via int: a negative float straight to uint8_t is undefined
+	case Moteus::Register::Fault:			state.fault = (uint8_t)(int)value; break;
 	case Moteus::Register::Position:		state.position = value; break;
 	case Moteus::Register::Velocity:		state.velocity = value; break;
 	case Moteus::Register::Torque:			state.torque = value; break;
 	case Moteus::Register::Voltage:			state.voltage = value; break;
 	case Moteus::Register::Temperature:		state.temperature = value; break;
-	default:								break;		// a register we don't track
+	default:								break;
 	}
 }
 
-static ParseResult Parse(const CanMessageBuffer& buf, uint8_t servoId, Moteus::ServoState& state, uint8_t hostId) noexcept
+// We ask for int8 and float registers only, so a reply in any other value type is refused
+bool Moteus::ParseReply(const CanMessageBuffer& buf, uint8_t servoId, ServoState& state, uint8_t hostId) noexcept
 {
-	const uint32_t expectedId = ((uint32_t)servoId << 8) | hostId;
-	if (buf.id.GetWholeId() != expectedId)
+	// A reply comes from the servo to us, without the reply bit
+	if (buf.id.GetWholeId() != (((uint32_t)servoId << FrameId::SourceShift) | hostId))
 	{
-		return ParseResult::notForUs;
+		return false;
 	}
 
-	const uint8_t *_ecv_array const data = buf.msg.raw;
-	const size_t length = buf.dataLength;
-	size_t pos = 0;
-	while (pos < length)
+	FrameReader frame(buf);
+	while (!frame.AtEnd())
 	{
-		const uint8_t type = data[pos++];
-		if (type == SubframeType::Nop)
+		const uint8_t type = frame.Byte();
+		if (type == Subframe::Nop)
 		{
 			continue;
 		}
-		if (type == SubframeType::WriteError || type == SubframeType::ReadError)
+		if ((type & Subframe::WhatMask) != Subframe::Reply)
 		{
-			return ParseResult::error;
-		}
-		if ((type & 0xF0) != SubframeType::ReplyBase)
-		{
-			return ParseResult::error;					// a subframe type we don't expect in a reply
+			return false;									// an error subframe, or something that doesn't belong in a reply
 		}
 
-		const uint8_t replyType = type & 0xFC;
-		uint32_t count = type & 0x03;
-		uint32_t reg;
-		if ((count == 0 && !FetchVaruint(data, length, pos, count)) || !FetchVaruint(data, length, pos, reg))
+		const uint8_t valueType = type & Subframe::ValueTypeMask;
+		size_t count = type & Subframe::CountMask;
+		if (count == 0)
 		{
-			return ParseResult::error;
+			count = frame.Varuint();						// too many registers for the type byte
 		}
+		uint32_t reg = frame.Varuint();
 
-		const size_t valueSize = (replyType == SubframeType::ReplyInt8) ? 1 : (replyType == SubframeType::ReplyInt16) ? 2 : 4;
-		if (pos + count * valueSize > length)
-		{
-			return ParseResult::error;
-		}
-
-		for (uint32_t i = 0; i < count; ++i, ++reg, pos += valueSize)
-		{
-			float value;
-			if (replyType == SubframeType::ReplyFloat)
-			{
-				value = LoadLEF32(&data[pos]);
-			}
-			else
-			{
-				const int32_t raw = (replyType == SubframeType::ReplyInt8) ? (int32_t)(int8_t)data[pos]
-									: (replyType == SubframeType::ReplyInt16) ? (int32_t)LoadLEI16(&data[pos])
-										: LoadLEI32(&data[pos]);
-				const bool isUnset = (replyType == SubframeType::ReplyInt8) ? raw == std::numeric_limits<int8_t>::min()
-										: (replyType == SubframeType::ReplyInt16) ? raw == std::numeric_limits<int16_t>::min()
-											: raw == std::numeric_limits<int32_t>::min();
-				const float scale = ScaleFor((uint16_t)reg, replyType);
-				value = (scale == 0.0) ? (float)raw
-						: (isUnset) ? std::numeric_limits<float>::quiet_NaN()
-							: (float)raw * scale;
-			}
-			StoreValue(state, (uint16_t)reg, value);
-		}
-	}
-	return ParseResult::ok;
-}
-
-bool Moteus::ParseReply(const CanMessageBuffer& buf, uint8_t servoId, ServoState& state, uint8_t hostId) noexcept
-{
-	return Parse(buf, servoId, state, hostId) == ParseResult::ok;
-}
-
-// Request and reply
-
-bool Moteus::Transact(CanTransport& bus, CanMessageBuffer& buf, uint8_t servoId, ServoState& state, uint32_t timeoutMillis) noexcept
-{
-	while (bus.Receive(CanRxQueue::fifo0, 0, nullptr)) { }		// discard any stale frames so we don't match an old reply
-
-	(void)bus.Send(CanTxSlot::fifo, timeoutMillis, &buf);
-
-	const uint32_t startTime = millis();
-	for (;;)
-	{
-		const uint32_t elapsed = millis() - startTime;
-		if (elapsed >= timeoutMillis || !bus.Receive(CanRxQueue::fifo0, timeoutMillis - elapsed, &buf))
+		// Check the whole subframe is there before storing any of it. Divide rather than multiply, so a huge count can't wrap round.
+		const size_t valueSize = (valueType == Subframe::Float) ? sizeof(float) : (valueType == Subframe::Int8) ? 1 : 0;
+		if (!frame.Ok() || valueSize == 0 || count > frame.Remaining() / valueSize)
 		{
 			return false;
 		}
-		switch (Parse(buf, servoId, state, DefaultHostId))
+
+		for (size_t i = 0; i < count; ++i, ++reg)
 		{
-		case ParseResult::ok:		return true;
-		case ParseResult::error:	return false;
-		case ParseResult::notForUs:	break;							// another device's frame, keep waiting
+			const float value = (valueType == Subframe::Float) ? frame.Float() : (float)(int8_t)frame.Byte();
+			Store(state, (uint16_t)reg, value);
 		}
 	}
+	return true;
 }
 
 #endif	// SUPPORT_CAN_EXPANSION && DUAL_CAN
